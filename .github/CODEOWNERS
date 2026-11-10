@@ -29,3 +29,8 @@
 
 # Threat model
 /docs/security/          @Adactin-Group/security-reviewers
+
+# Crawler security-sensitive code
+/src/crawler/fetch/        @Adactin-Group/security-reviewers
+/src/crawler/store/        @Adactin-Group/security-reviewers
+/src/crawler/config.py     @Adactin-Group/security-reviewers

@@ -31,7 +31,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BODY: ${{ github.event.pull_request.body }}
           # Edit this pattern per project to match its security-sensitive paths.
-          SENSITIVE: '(^|/)(auth|rbac|security|crypto|uploads?|migrations)/|^infra/|^\.github/workflows/|^\.claude/|(^|/)Dockerfile$|\.tf$'
+          SENSITIVE: '(^|/)(auth|rbac|security|crypto|fetch|store|uploads?|migrations)/|^infra/|^\.github/workflows/|^\.claude/|(^|/)Dockerfile$|\.tf$|(^|/)(config|settings)\.py$|^pyproject\.toml$'
           MODEL: docs/security/threat-model.md
         run: |
           files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename')
