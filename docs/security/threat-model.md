@@ -1,73 +1,83 @@
-# Threat Model — <PROJECT_NAME>
+# Threat Model - webscrapeagent-crawler
 
 | Item | Value |
 |---|---|
 | Owner | <SECURITY_OWNER> (security-reviewers) |
-| Risk tier | <1 / 2 / 3 / 4> (Adactin AI Governance Framework) |
-| Highest data class | <synthetic / internal / confidential / highly-confidential> |
+| Risk tier | 2 (Adactin AI Governance Framework) |
+| Highest data class | Internal - public web content that may incidentally contain personal data |
 | Last reviewed | <YYYY-MM-DD> by <NAME> |
-| Method | STRIDE per component, plus AI build-time and run-time threats |
+| Method | STRIDE per component, plus AI build-time and RAG-specific threats |
 
 ## When this file must be updated
 
-Update it in the **same pull request** whenever a change:
-
-- adds or changes authentication, sessions, roles or permissions;
-- stores, exports or displays personal, financial or identity data;
-- adds a file upload or download, an external integration, a webhook or an API;
-- changes infrastructure, network exposure, CI/CD workflows or AI-assistant configuration;
-- adds an AI/LLM feature, prompt or agent.
-
-CI enforces this: the `Threat model updated for sensitive changes` check fails if
-security-sensitive paths change without an update here, unless the author ticks
-"Threat model: no update needed" in the pull request and explains why.
+In the **same pull request** whenever a change touches URL fetching, crawled-content
+handling, secrets/config, the vector-DB writer, the Dockerfile, infrastructure,
+the trigger function, CI workflows or AI-assistant configuration. CI enforces this
+(`Threat model updated for sensitive changes`); the author may instead tick
+"Threat model: no update needed" and explain why.
 
 ## 1. System overview
 
-<One paragraph: what the system does, who uses it, where it runs.>
+A scheduled trigger (AWS Lambda or Azure Function) starts an ECS Fargate task.
+The task crawls approved sites with Crawl4AI, converts pages to Markdown,
+chunks and embeds them, and upserts vectors with source metadata into the vector
+database used by downstream RAG agents.
 
 ```mermaid
 flowchart LR
     subgraph Internet["Untrusted: internet"]
-        U[User browser]
-        X[External service]
+        W[Target websites]
     end
-    subgraph App["Trust boundary: application"]
-        W[Web / API]
+    subgraph Trigger["Trust boundary: scheduler"]
+        T[Lambda / Azure Function<br/>scheduled]
     end
-    subgraph Data["Trust boundary: private data"]
-        D[(Database)]
-        S[(File storage)]
+    subgraph Task["Trust boundary: ECS task (private subnet)"]
+        F[Fetch + URL guard]
+        X[Transform + chunk]
+        E[Embed client]
+        S[Vector-DB writer]
     end
-    U -->|HTTPS, authenticated| W
-    X -->|Signed webhook| W
-    W -->|Managed identity| D
-    W -->|Managed identity| S
+    subgraph Services["Trust boundary: managed services"]
+        EP[Embedding API]
+        V[(Vector DB)]
+        SM[Secrets Manager / Key Vault]
+    end
+    T -->|RunTask, scoped role| F
+    F -->|HTTPS via egress proxy/NAT| W
+    F --> X --> E --> S
+    E -->|API key from secret| EP
+    S -->|Credential from secret| V
+    SM -.->|injected at start| Task
 ```
 
 ## 2. Assets and data classification
 
-| Asset | Data class | Where stored | Who may access |
+| Asset | Data class | Where | Who may access |
 |---|---|---|---|
-| <e.g. Candidate identity documents> | Highly confidential | <e.g. Blob storage> | <roles> |
-| Secrets and keys | Highly confidential | Key Vault only | Workload identities |
-| Source code and pipelines | Internal | GitHub | Teams via CODEOWNERS |
+| Crawled Markdown and chunks | Internal (may contain personal data) | Vector DB | Crawler writer role; RAG agents read-only |
+| Approved site allowlist | Internal | Config (reviewed via PR) | Business owner approves |
+| Embedding API key, vector-DB credential | Highly confidential | Secrets Manager / Key Vault | ECS task role only |
+| Container image | Internal | Container registry | CI push; ECS pull |
+| Source code and pipelines | Internal | GitHub (private) | Teams via CODEOWNERS |
 
 ## 3. Actors and trust boundaries
 
-| Actor | Trust level | Authenticated by |
+| Actor | Trust | Authenticated by |
 |---|---|---|
-| Staff user | Internal | <Entra ID SSO + MFA> |
-| External user | Untrusted until verified | <method> |
-| External service | Untrusted | <signature / mTLS> |
+| Scheduler function | Privileged workload | Cloud identity (IAM role / managed identity), RunTask only |
+| ECS task | Privileged workload | Task role, least privilege |
+| Target websites | **Untrusted** | - (content may be hostile) |
+| Downstream RAG agents | Consumers of stored content | Read-only vector-DB access |
 | CI/CD pipeline | Privileged workload | OIDC federation, no stored secrets |
-| AI coding assistant | Untrusted actor with the developer's local rights | Developer identity; limited by `.claude/settings.json` |
+| AI coding assistant | Untrusted actor with developer's local rights | Developer identity; `.claude/settings.json` |
 
 ## 4. Entry points
 
-| Entry point | Exposed to | Auth required | Notes |
-|---|---|---|---|
-| <e.g. POST /api/uploads> | Internet | Yes | Size/type limits, malware scan |
+| Entry point | Exposed to | Notes |
+|---|---|---|
+| Scheduled trigger invocation | Cloud scheduler only | No public endpoint |
+| HTTP responses from crawled sites | Internet | Untrusted input: size/time limits, sanitisation |
+| Configuration (allowlist, limits) | Repo via PR | Reviewed change only |
 
 ## 5. Threat register (STRIDE)
 
@@ -75,26 +85,27 @@ Rating = Likelihood x Impact (H/M/L). Status: Open / Planned / Mitigated / Accep
 
 | ID | Component | STRIDE | Threat | L | I | Rating | Mitigation | Status | Owner | Evidence |
 |---|---|---|---|---|---|---|---|---|---|---|
-| T01 | Auth | Spoofing | Stolen session or token used to impersonate a user | M | H | High | MFA, short-lived tokens, HttpOnly SameSite cookies | Planned | | |
-| T02 | API | Tampering / EoP | User changes an ID to reach another person's record (broken access control) | H | H | Critical | Server-side, deny-by-default authorization on every request; negative tests | Planned | | |
-| T03 | API | Repudiation | Sensitive action cannot be traced to a person | M | M | Medium | Append-only audit events with actor, time, action, target | Planned | | |
-| T04 | Repo / logs | Info disclosure | Secrets or personal data committed or logged | M | H | High | gitleaks hook, push protection, log redaction | Mitigated (repo) | | |
-| T05 | API | Denial of service | Unbounded uploads or requests exhaust resources | M | M | Medium | Size limits, rate limiting, timeouts | Planned | | |
-| T06 | Admin | Elevation of privilege | Role administration abused to self-grant access | L | H | Medium | No self-grant, approval for privileged roles, audit | Planned | | |
-| T07 | Supply chain | Tampering | Malicious, typosquatted or AI-hallucinated dependency | M | H | High | Dependency review, lockfile, human review of new packages | Mitigated (CI) | | |
-| T08 | AI assistant | Tampering / Info disclosure | Coding agent runs destructive commands or reads secrets | M | H | High | Claude Code deny rules, no elevated sessions, PR-only changes | Mitigated (repo) | | |
-| T09 | CI/CD | Tampering / EoP | Compromised action or workflow injection | L | H | Medium | SHA-pinned GitHub-only actions, read-only token, env-var inputs | Mitigated | | |
-| T10 | AI feature | Tampering / Info disclosure | Prompt injection makes an AI feature leak data or take actions | <M> | <H> | | Treat model output as untrusted; least-privilege tools; human approval | n/a until AI feature | | |
+| C01 | Fetch | EoP / Info disclosure | **SSRF**: crawler reaches internal or metadata endpoints (169.254.169.254, 127.0.0.1, VPC ranges) via a URL or redirect, leaking task credentials | M | H | High | https-only host allowlist; resolve DNS and block private/loopback/link-local/metadata ranges; re-check every redirect; IMDSv2/task-role scoping; egress via proxy/NAT with allowlist | Planned | | |
+| C02 | Transform / Store | Tampering | **RAG poisoning / prompt injection**: hostile page text stored and later followed by an LLM agent | M | H | High | Strip scripts, hidden text and instruction-like content; store source and crawl time; downstream agents treat retrieved text as data | Planned | | |
+| C03 | Fetch | DoS | Crawler trap, huge pages or slow responses exhaust the task or cost | M | M | Medium | Caps on pages, depth, size, time; per-host rate limit; task timeout | Planned | | |
+| C04 | Fetch | Repudiation / legal | Crawling against robots.txt or site terms | M | M | Medium | robots.txt check, descriptive User-Agent, business-approved allowlist | Planned | | |
+| C05 | Store | Info disclosure | Personal data from pages stored and exposed via RAG | M | M | Medium | PII detection/redaction or exclusion rules; retention and deletion policy | Open | | |
+| C06 | Config | Info disclosure | Embedding or vector-DB secret in code, image, logs or env dumps | M | H | High | Secrets injected from Secrets Manager/Key Vault; gitleaks + push protection; no secret logging | Mitigated (repo) | | |
+| C07 | Store | Tampering / EoP | Writer credential over-privileged (delete/admin on vector DB) | M | H | High | Collection-scoped write-only credential; separate read role for RAG | Planned | | |
+| C08 | Container | EoP | Container runs as root or with excess capabilities; vulnerable base image | M | H | High | Non-root user, minimal pinned base image, read-only filesystem where possible, image scanning | Planned | | |
+| C09 | Trigger | EoP | Trigger function role can do more than start this task | L | H | Medium | Role limited to ecs:RunTask on one task definition + iam:PassRole for its roles | Planned | | |
+| C10 | Supply chain | Tampering | Malicious, typosquatted or AI-hallucinated Python dependency | M | H | High | Pinned versions, pip-audit, Dependency review, human review of new packages | Mitigated (CI) | | |
+| C11 | AI assistant | Tampering | AI-generated code brought in unreviewed (hidden behaviour, disabled checks, hard-coded URLs/keys) | M | H | High | One module per OpenSpec change; human review; tests per module; CODEOWNERS on fetch/store/infra | Mitigated (process) | | |
+| C12 | CI/CD | Tampering / EoP | Compromised action or workflow injection | L | H | Medium | SHA-pinned GitHub-only actions, read-only token | Mitigated | | |
 
 ## 6. AI-specific considerations
 
-**Build time (AI-built code):** AI-generated code, specs and infrastructure are
-reviewed as untrusted contributions; agents never hold production credentials;
-facts stated by AI (versions, capabilities, legal claims) are verified.
+**Build time:** the crawler was first generated by Claude Code outside this repo.
+Each module is migrated as an untrusted contribution (C11) and must arrive with tests.
 
-**Run time (AI-enabled features), if any:** document model/provider, data sent to
-it, retention terms, prompt-injection defences, output validation, human-in-the-loop
-points and the kill switch.
+**Run time:** the crawler does not call an LLM, but its output feeds LLM agents.
+Stored content is therefore a prompt-injection surface (C02) and must be sanitised
+and attributable to its source.
 
 ## 7. Accepted risks
 
@@ -106,4 +117,4 @@ points and the kill switch.
 
 | Date | Change | Reviewer |
 |---|---|---|
-| <YYYY-MM-DD> | Initial threat model from template | |
+| <YYYY-MM-DD> | Initial crawler threat model | |
